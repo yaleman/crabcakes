@@ -1088,7 +1088,6 @@ impl S3Handler {
         bucket_name: &str,
         path: &str,
     ) -> Response<Full<Bytes>> {
-        let mut prefix: Option<String> = None;
         let mut max_keys = 1000;
         let mut continuation_token = None;
 
@@ -1115,68 +1114,38 @@ impl S3Handler {
             }
         }
 
-        // Extract bucket name from path if present (path-style request)
-        // e.g., /bucket1?list-type=2 or /bucket1/key?list-type=2
-        let path_trimmed = path.trim_start_matches('/');
-        let bucket_from_path = if !path_trimmed.is_empty() && path_trimmed != "/" {
-            if let Some(slash_pos) = path_trimmed.find('/') {
-                // Has a slash, extract bucket part
-                Some(&path_trimmed[..slash_pos])
-            } else {
-                // No slash - could be bucket or file
-                Some(path_trimmed)
-            }
-        } else {
-            None
-        };
-
-        // Determine the prefix based on path and query
-        if let Some(bucket) = bucket_from_path {
-            if let Some(query_prefix) = query_prefix {
-                // Combine bucket with query prefix: /bucket1?prefix=test.txt -> bucket1/test.txt
-                prefix = Some(format!("{}/{}", bucket, query_prefix));
-            } else {
-                // No query prefix - check if path has more parts or looks like a file
-                if let Some(slash_pos) = path_trimmed.find('/') {
-                    // Path like /bucket1/test.txt -> prefix=bucket1/test.txt
-                    let key_part = &path_trimmed[slash_pos + 1..];
-                    if !key_part.is_empty() {
-                        prefix = Some(format!("{}/{}", bucket, key_part));
-                    } else {
-                        // Just the bucket: /bucket1/ -> prefix=bucket1/
-                        prefix = Some(format!("{}/", bucket));
-                    }
-                } else if bucket.contains('.') {
-                    // Path like /test.txt (no slash, has dot) - treat as file prefix, not bucket
-                    prefix = Some(bucket.to_string());
-                } else {
-                    // Path like /bucket1 (no slash, no dot) - treat as bucket
-                    prefix = Some(format!("{}/", bucket));
-                }
-            }
-        } else if let Some(query_prefix) = query_prefix {
-            // No bucket in path, just use query prefix as-is
-            // e.g., /?list-type=2&prefix=test -> prefix=test
-            prefix = Some(query_prefix);
+        if bucket_name.is_empty() {
+            return self.invalid_bucket_name_response("A bucket is required to list objects");
         }
+        let prefix = query_prefix.unwrap_or_else(|| {
+            path.trim_start_matches('/')
+                .split_once('/')
+                .map_or("", |(_, key)| key)
+                .to_string()
+        });
 
         match self
             .filesystem
-            .list_directory(prefix.as_deref(), max_keys, continuation_token.as_deref())
+            .list_bucket_directory(
+                bucket_name,
+                &prefix,
+                max_keys,
+                continuation_token.as_deref(),
+            )
             .await
         {
-            Ok((entries, next_token)) => {
+            Ok(page) => {
                 debug!(
-                    count = entries.len(),
-                    has_more = next_token.is_some(),
+                    count = page.entries.len(),
+                    has_more = page.next_key.is_some(),
                     "Listed directory entries"
                 );
                 let response = ListBucketResponse::new(
                     bucket_name.to_string(),
-                    prefix.unwrap_or_default(),
+                    prefix,
                     max_keys,
-                    entries,
-                    next_token,
+                    page.entries,
+                    page.next_key,
                 );
 
                 match to_xml(response) {
@@ -1230,41 +1199,18 @@ impl S3Handler {
             }
         }
 
-        // Extract bucket name from path if present (same logic as V2)
-        let path_trimmed = path.trim_start_matches('/');
-        let bucket_from_path = if !path_trimmed.is_empty() && path_trimmed != "/" {
-            if let Some(slash_pos) = path_trimmed.find('/') {
-                Some(&path_trimmed[..slash_pos])
-            } else {
-                Some(path_trimmed)
-            }
-        } else {
-            None
-        };
+        if bucket_name.is_empty() {
+            return self.invalid_bucket_name_response("A bucket is required to list objects");
+        }
+        let prefix = query_prefix.unwrap_or_else(|| {
+            path.trim_start_matches('/')
+                .split_once('/')
+                .map_or("", |(_, key)| key)
+                .to_string()
+        });
 
-        // Determine the prefix based on path and query
-        let prefix = if let Some(bucket) = bucket_from_path {
-            if let Some(query_prefix) = query_prefix {
-                format!("{}/{}", bucket, query_prefix)
-            } else if let Some(slash_pos) = path_trimmed.find('/') {
-                let key_part = &path_trimmed[slash_pos + 1..];
-                if !key_part.is_empty() {
-                    path_trimmed.to_string()
-                } else {
-                    format!("{}/", bucket)
-                }
-            } else {
-                format!("{}/", bucket)
-            }
-        } else if let Some(qp) = query_prefix {
-            format!("{}/{}", bucket_name, qp)
-        } else {
-            format!("{}/", bucket_name)
-        };
-
-        let prefix_str = prefix.as_str();
         debug!(
-            prefix = %prefix_str,
+            prefix = %prefix,
             max_keys = max_keys,
             marker = %marker,
             "Listing objects (V1)"
@@ -1279,19 +1225,19 @@ impl S3Handler {
 
         match self
             .filesystem
-            .list_directory(Some(prefix_str), max_keys, marker_opt)
+            .list_bucket_directory(bucket_name, &prefix, max_keys, marker_opt)
             .await
         {
-            Ok((entries, next_marker)) => {
-                debug!(count = entries.len(), "Listed objects (V1)");
+            Ok(page) => {
+                debug!(count = page.entries.len(), "Listed objects (V1)");
 
                 let response = ListBucketV1Response::new(
                     bucket_name.to_string(),
-                    prefix_str.to_string(),
+                    prefix,
                     marker,
                     max_keys,
-                    entries,
-                    next_marker,
+                    page.entries,
+                    page.next_key,
                 );
 
                 match to_xml(response) {

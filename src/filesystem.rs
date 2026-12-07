@@ -33,6 +33,11 @@ pub struct DirectoryEntry {
     pub etag: String,
 }
 
+pub struct BucketListingPage {
+    pub entries: Vec<DirectoryEntry>,
+    pub next_key: Option<String>,
+}
+
 pub struct FilesystemService {
     root_dir: PathBuf,
 }
@@ -137,6 +142,33 @@ impl FilesystemService {
         buckets.sort();
         debug!(count = buckets.len(), buckets = ?buckets, "Found buckets");
         Ok(buckets)
+    }
+
+    /// List objects using S3's bucket-relative keys and pagination boundaries.
+    pub async fn list_bucket_directory(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        max_keys: usize,
+        start_after: Option<&str>,
+    ) -> Result<BucketListingPage, std::io::Error> {
+        let bucket_prefix = format!("{bucket}/");
+        let storage_prefix = format!("{bucket_prefix}{prefix}");
+        let storage_start = start_after.map(|key| format!("{bucket_prefix}{key}"));
+        let (mut entries, next) = self
+            .list_directory(Some(&storage_prefix), max_keys, storage_start.as_deref())
+            .await?;
+
+        // Every result and pagination key comes from the exact bucket prefix above.
+        // Remove only that one component, even when the key itself starts with it.
+        for entry in &mut entries {
+            entry.key.replace_range(..bucket_prefix.len(), "");
+        }
+        let next_key = next.map(|mut key| {
+            key.replace_range(..bucket_prefix.len(), "");
+            key
+        });
+        Ok(BucketListingPage { entries, next_key })
     }
 
     pub async fn list_directory(

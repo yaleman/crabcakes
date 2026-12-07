@@ -93,13 +93,13 @@ Lists objects with optional prefix filtering and pagination. Supports both:
 - Virtual-hosted style: `GET /?list-type=2&prefix=test`
 - Path-style: `GET /bucket1/?list-type=2` or `GET /bucket1?prefix=test.txt`
 
-Pagination uses `continuation-token` and `max-keys` parameters.
+Pagination uses `continuation-token` and `max-keys` parameters. Returned keys and prefixes are bucket-relative. An object key that starts with the bucket name keeps that literal component.
 
 #### ListObjectsV1 (GET /?prefix= or /?marker=)
 
 Legacy listing API for backward compatibility. Detected when query contains `prefix=`, `marker=`, or `max-keys=` without `list-type=2`.
 
-Pagination uses `marker` parameter instead of `continuation-token`.
+Pagination uses `marker` parameter instead of `continuation-token`. Keys, prefixes and markers are bucket-relative.
 
 ### Object Operations
 
