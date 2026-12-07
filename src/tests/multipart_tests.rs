@@ -365,7 +365,7 @@ async fn test_complete_upload_missing_part() {
 }
 
 #[tokio::test]
-async fn test_complete_upload_etag_mismatch() {
+async fn test_complete_upload_etag_mismatch_preserves_destination_and_allows_retry() {
     let (manager, temp_dir) = MultipartManager::new_test();
 
     let metadata = manager
@@ -373,21 +373,57 @@ async fn test_complete_upload_etag_mismatch() {
         .await
         .expect("Should create upload");
 
-    // Upload part
-    manager
-        .upload_part("test-bucket", &metadata.upload_id, 1, b"Part 1")
+    // Both parts cross the assembly buffer boundary.
+    let first = vec![b'a'; 300_000];
+    let second = vec![b'b'; 350_000];
+    let part1 = manager
+        .upload_part("test-bucket", &metadata.upload_id, 1, &first)
         .await
         .expect("Should upload part 1");
+    let part2 = manager
+        .upload_part("test-bucket", &metadata.upload_id, 2, &second)
+        .await
+        .expect("Should upload part 2");
 
-    // Try to complete with wrong ETag
     let dest_path = temp_dir.path().join("completed-file.txt");
-    let parts = vec![(1, "\"wrong-etag\"".to_string())];
+    tokio::fs::write(&dest_path, b"existing object")
+        .await
+        .expect("Should write original object");
 
     let result = manager
-        .complete_upload("test-bucket", &metadata.upload_id, &parts, &dest_path)
+        .complete_upload(
+            "test-bucket",
+            &metadata.upload_id,
+            &[(1, part1.etag.clone()), (2, "wrong-etag".to_string())],
+            &dest_path,
+        )
         .await;
+    assert!(matches!(
+        result,
+        Err(crate::error::CrabCakesError::BadRequest(_))
+    ));
+    assert_eq!(
+        tokio::fs::read(&dest_path)
+            .await
+            .expect("Read original object"),
+        b"existing object"
+    );
 
-    assert!(result.is_err());
+    let final_etag = manager
+        .complete_upload(
+            "test-bucket",
+            &metadata.upload_id,
+            &[(1, part1.etag), (2, part2.etag)],
+            &dest_path,
+        )
+        .await
+        .expect("Should complete the same upload after correcting its ETag");
+    let expected = [first, second].concat();
+    assert_eq!(
+        tokio::fs::read(dest_path).await.expect("Read replacement"),
+        expected
+    );
+    assert_eq!(final_etag, format!("\"{:x}\"", md5::compute(&expected)));
 }
 
 #[tokio::test]
