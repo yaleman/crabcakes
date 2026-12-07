@@ -33,6 +33,11 @@ pub struct DirectoryEntry {
     pub etag: String,
 }
 
+pub struct BucketListingPage {
+    pub entries: Vec<DirectoryEntry>,
+    pub next_key: Option<String>,
+}
+
 pub struct FilesystemService {
     root_dir: PathBuf,
 }
@@ -146,7 +151,7 @@ impl FilesystemService {
         prefix: &str,
         max_keys: usize,
         start_after: Option<&str>,
-    ) -> Result<(Vec<DirectoryEntry>, Option<String>), std::io::Error> {
+    ) -> Result<BucketListingPage, std::io::Error> {
         let bucket_prefix = format!("{bucket}/");
         let storage_prefix = format!("{bucket_prefix}{prefix}");
         let storage_start = start_after.map(|key| format!("{bucket_prefix}{key}"));
@@ -159,11 +164,11 @@ impl FilesystemService {
         for entry in &mut entries {
             entry.key.replace_range(..bucket_prefix.len(), "");
         }
-        let next = next.map(|mut key| {
+        let next_key = next.map(|mut key| {
             key.replace_range(..bucket_prefix.len(), "");
             key
         });
-        Ok((entries, next))
+        Ok(BucketListingPage { entries, next_key })
     }
 
     pub async fn list_directory(

@@ -1134,18 +1134,18 @@ impl S3Handler {
             )
             .await
         {
-            Ok((entries, next_token)) => {
+            Ok(page) => {
                 debug!(
-                    count = entries.len(),
-                    has_more = next_token.is_some(),
+                    count = page.entries.len(),
+                    has_more = page.next_key.is_some(),
                     "Listed directory entries"
                 );
                 let response = ListBucketResponse::new(
                     bucket_name.to_string(),
                     prefix,
                     max_keys,
-                    entries,
-                    next_token,
+                    page.entries,
+                    page.next_key,
                 );
 
                 match to_xml(response) {
@@ -1228,16 +1228,16 @@ impl S3Handler {
             .list_bucket_directory(bucket_name, &prefix, max_keys, marker_opt)
             .await
         {
-            Ok((entries, next_marker)) => {
-                debug!(count = entries.len(), "Listed objects (V1)");
+            Ok(page) => {
+                debug!(count = page.entries.len(), "Listed objects (V1)");
 
                 let response = ListBucketV1Response::new(
                     bucket_name.to_string(),
                     prefix,
                     marker,
                     max_keys,
-                    entries,
-                    next_marker,
+                    page.entries,
+                    page.next_key,
                 );
 
                 match to_xml(response) {
