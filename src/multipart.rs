@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, error, instrument, warn};
 use uuid::Uuid;
 
@@ -324,61 +324,52 @@ impl MultipartManager {
         // Verify upload exists
         self.get_metadata(bucket, upload_id).await?;
 
-        // Verify all parts exist and ETags match
+        // Stage the assembled object outside the bucket; a bad part or failed write
+        // must not expose a partial object or replace an existing destination.
+        let upload_dir = self.upload_dir(bucket, upload_id);
+        let (file, staged_path) = tempfile::NamedTempFile::new_in(&upload_dir)?.into_parts();
+        let mut staged_file = fs::File::from_std(file);
+        let mut buffer = vec![0; 128 * 1024];
+        let mut object_digest = md5::Context::new();
+        let mut total_size = 0u64;
+
         for (part_number, expected_etag) in parts {
             let part_path = self.part_path(bucket, upload_id, *part_number);
-            if !part_path.exists() {
-                return Err(CrabCakesError::other(&format!(
-                    "Part {} not found",
-                    part_number
-                )));
-            }
-
-            let data = fs::read(&part_path).await.inspect_err(|e| {
-                error!(part_path=%part_path.display(), "Failed to read part {}: {}", part_number, e)
-            })?;
-
-            let actual_etag = format!("{:x}", md5::compute(&data));
-            // Normalize ETags by removing quotes for comparison
-            let expected_normalized = expected_etag.trim_matches('"');
-            let actual_normalized = actual_etag.trim_matches('"');
-            if expected_normalized != actual_normalized {
-                return Err(CrabCakesError::other(&format!(
-                    "ETag mismatch for part {}: expected {}, got {}",
-                    part_number, expected_etag, actual_etag
-                )));
-            }
-        }
-
-        // Create destination file and concatenate all parts
-        let mut dest_file = fs::File::create(dest_path).await.inspect_err(
-            |e| error!(dest_path=%dest_path.display(), "Failed to create destination file: {}", e),
-        )?;
-
-        let mut all_data = Vec::new();
-
-        for (part_number, _) in parts {
-            let part_path = self.part_path(bucket, upload_id, *part_number);
-            let data = fs::read(&part_path).await.inspect_err(|e| {
-                error!(part_path=%part_path.display(), "Failed to read part {}: {}", part_number, e)
-            })?;
-
-            dest_file.write_all(&data).await.inspect_err(
-                |e| error!(part_number=%part_number, "Failed to write part {}: {}", part_number, e),
+            let mut part = fs::File::open(&part_path).await.inspect_err(
+                |e| error!(part_path=%part_path.display(), "Failed to open multipart part: {e}"),
             )?;
+            let mut part_digest = md5::Context::new();
+            loop {
+                let bytes_read = part.read(&mut buffer).await?;
+                if bytes_read == 0 {
+                    break;
+                }
 
-            all_data.extend_from_slice(&data);
+                let chunk = &buffer[..bytes_read];
+                part_digest.consume(chunk);
+                object_digest.consume(chunk);
+                staged_file.write_all(chunk).await?;
+                total_size += bytes_read as u64;
+            }
+
+            let actual_etag = format!("{:x}", part_digest.finalize());
+            if expected_etag.trim_matches('"') != actual_etag {
+                return Err(CrabCakesError::BadRequest(format!(
+                    "ETag mismatch for part {part_number}: expected {expected_etag}, got {actual_etag}"
+                )));
+            }
         }
 
-        dest_file.sync_all().await.inspect_err(
-            |e| error!(dest_path=%dest_path.display(), "Failed to sync destination file: {}", e),
+        staged_file.sync_all().await?;
+        drop(staged_file);
+        fs::rename(&staged_path, dest_path).await.inspect_err(
+            |e| error!(dest_path=%dest_path.display(), "Failed to publish multipart object: {e}"),
         )?;
 
-        // Generate final ETag (MD5 of complete object)
-        let final_etag = format!("\"{:x}\"", md5::compute(&all_data));
+        // Preserve the existing ETag format: MD5 of the complete object.
+        let final_etag = format!("\"{:x}\"", object_digest.finalize());
 
-        // Clean up multipart state
-        let upload_dir = self.upload_dir(bucket, upload_id);
+        // Clean up multipart state only once the assembled object has been published.
         if let Err(e) = fs::remove_dir_all(&upload_dir).await {
             error!(error = %e, "Failed to cleanup multipart upload directory");
         }
@@ -386,7 +377,7 @@ impl MultipartManager {
         debug!(
             upload_id = %upload_id,
             parts = %parts.len(),
-            total_size = %all_data.len(),
+            total_size,
             "Completed multipart upload"
         );
 
