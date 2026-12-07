@@ -448,10 +448,12 @@ async fn test_listed_keys_round_trip_through_s3() {
     // An object deliberately starts with its bucket name. Preserve that literal
     // part and make sure a matching key in a different bucket is not listed.
     let other_path = temp_dir.path().join(TEST_ALLOWED_BUCKET).join(&first_key);
-    fs::create_dir_all(other_path.parent().unwrap())
+    fs::create_dir_all(other_path.parent().expect("other bucket object parent"))
         .await
-        .unwrap();
-    fs::write(&other_path, b"other bucket").await.unwrap();
+        .expect("create other bucket fixture directory");
+    fs::write(&other_path, b"other bucket")
+        .await
+        .expect("write other bucket fixture");
     for key in [&first_key, &second_key] {
         client
             .put_object()
@@ -499,9 +501,14 @@ async fn test_listed_keys_round_trip_through_s3() {
         .bucket(bucket)
         .delete(
             Delete::builder()
-                .objects(ObjectIdentifier::builder().key(listed).build().unwrap())
+                .objects(
+                    ObjectIdentifier::builder()
+                        .key(listed)
+                        .build()
+                        .expect("build listed object identifier"),
+                )
                 .build()
-                .unwrap(),
+                .expect("build batch delete request"),
         )
         .send()
         .await
@@ -517,7 +524,10 @@ async fn test_listed_keys_round_trip_through_s3() {
             .is_err()
     );
     assert_eq!(
-        fs::read(other_path).await.unwrap().as_slice(),
+        fs::read(other_path)
+            .await
+            .expect("read untouched fixture")
+            .as_slice(),
         b"other bucket"
     );
     handle.abort();
@@ -1294,8 +1304,8 @@ async fn test_list_objects_v1_pagination() {
 
     assert_eq!(contents.len(), 1);
     assert_eq!(list.is_truncated(), Some(true));
-    let first = contents[0].key().unwrap();
-    let marker = list.next_marker().unwrap();
+    let first = contents[0].key().expect("first V1 listed key");
+    let marker = list.next_marker().expect("V1 next marker");
     assert_eq!(marker, first);
     assert!(!marker.starts_with(&format!("{TEST_ALLOWED_BUCKET2}/")));
     let next = client
@@ -1307,7 +1317,7 @@ async fn test_list_objects_v1_pagination() {
         .await
         .expect("list next V1 page");
     assert_eq!(next.marker(), Some(marker));
-    assert!(next.contents()[0].key().unwrap() > first);
+    assert!(next.contents()[0].key().expect("second V1 listed key") > first);
 
     handle.abort();
 }
