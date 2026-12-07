@@ -226,10 +226,9 @@ async fn test_list_objects() {
     let output = result.expect("Failed to get list objects result");
     let contents = output.contents();
     assert!(!contents.is_empty());
-    let file_to_find = format!("{}/testuser/test.txt", TEST_ALLOWED_BUCKET2);
-    dbg!(contents);
+    let file_to_find = "testuser/test.txt";
     assert!(
-        contents.iter().any(|obj| obj.key() == Some(&file_to_find)),
+        contents.iter().any(|obj| obj.key() == Some(file_to_find)),
         "Expected to find {file_to_find} in listing"
     );
 
@@ -373,10 +372,9 @@ async fn test_list_objects_with_prefix() {
     let output = result.expect("Failed to get list objects with prefix result");
     let contents = output.contents();
     assert!(!contents.is_empty());
-    dbg!(contents);
-    let file_to_find = format!("{}/testuser/test.txt", TEST_ALLOWED_BUCKET2);
+    let file_to_find = "testuser/test.txt";
     assert!(
-        contents.iter().any(|obj| obj.key() == Some(&file_to_find)),
+        contents.iter().any(|obj| obj.key() == Some(file_to_find)),
         "Expected to find {file_to_find} in listing"
     );
 
@@ -425,21 +423,104 @@ async fn test_list_with_file_prefix() {
     );
 
     let output = result.expect("Failed to get list objects with file prefix result");
-    dbg!(&output);
-    assert_eq!(
-        output.prefix(),
-        Some(format!("{TEST_ALLOWED_BUCKET2}/{prefix}").as_str())
-    );
-
-    let contents = output.contents();
-    assert!(!contents.is_empty());
+    assert_eq!(output.prefix(), Some(prefix));
     assert!(
-        contents
+        output
+            .contents()
             .iter()
-            .any(|obj| obj.key() == Some("bucket2/testuser/test.txt")),
-        "Expected to find \"bucket2/testuser/test.txt\" in listing"
+            .any(|obj| obj.key() == Some("testuser/test.txt")),
+        "Expected a bucket-relative object key"
     );
-    dbg!(&output);
+}
+
+#[tokio::test]
+async fn test_listed_keys_round_trip_through_s3() {
+    use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+
+    let temp_dir = setup_test_files().await;
+    let (handle, port) = start_test_server(temp_dir.path()).await;
+    let client = create_s3_client(port).await;
+    let bucket = TEST_ALLOWED_BUCKET2;
+    let prefix = format!("{bucket}/");
+    let first_key = format!("{prefix}one.txt");
+    let second_key = format!("{prefix}two.txt");
+
+    // An object deliberately starts with its bucket name. Preserve that literal
+    // part and make sure a matching key in a different bucket is not listed.
+    let other_path = temp_dir.path().join(TEST_ALLOWED_BUCKET).join(&first_key);
+    fs::create_dir_all(other_path.parent().unwrap())
+        .await
+        .unwrap();
+    fs::write(&other_path, b"other bucket").await.unwrap();
+    for key in [&first_key, &second_key] {
+        client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(b"fixture".to_vec().into())
+            .send()
+            .await
+            .expect("put fixture");
+    }
+
+    let first = client
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix(&prefix)
+        .max_keys(1)
+        .send()
+        .await
+        .expect("list first page");
+    assert_eq!(first.prefix(), Some(prefix.as_str()));
+    let listed = first.contents()[0].key().expect("listed key");
+    assert_eq!(listed, first_key);
+
+    let second = client
+        .list_objects_v2()
+        .bucket(bucket)
+        .prefix(&prefix)
+        .max_keys(1)
+        .continuation_token(first.next_continuation_token().expect("next token"))
+        .send()
+        .await
+        .expect("list second page");
+    assert_eq!(second.contents()[0].key(), Some(second_key.as_str()));
+    assert_eq!(second.is_truncated(), Some(false));
+
+    client
+        .head_object()
+        .bucket(bucket)
+        .key(listed)
+        .send()
+        .await
+        .expect("head listed key");
+    let response = client
+        .delete_objects()
+        .bucket(bucket)
+        .delete(
+            Delete::builder()
+                .objects(ObjectIdentifier::builder().key(listed).build().unwrap())
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .expect("delete listed key");
+    assert!(response.errors().is_empty());
+    assert!(
+        client
+            .head_object()
+            .bucket(bucket)
+            .key(listed)
+            .send()
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(other_path).await.unwrap().as_slice(),
+        b"other bucket"
+    );
+    handle.abort();
 }
 
 #[tokio::test]
@@ -1211,29 +1292,22 @@ async fn test_list_objects_v1_pagination() {
     let list = list_result.expect("Failed to list objects V1 with pagination");
     let contents = list.contents();
 
-    // Debug output
-    eprintln!("Pagination test - returned {} objects", contents.len());
-    eprintln!("is_truncated: {:?}", list.is_truncated());
-    eprintln!("next_marker: {:?}", list.next_marker());
-
-    // Should only get 1 object due to max_keys
-    assert_eq!(
-        contents.len(),
-        1,
-        "Should only return 1 object with max_keys=1"
-    );
-
-    // Check if truncated - allow false if there's only one object total
-    if contents.len() == 1 {
-        eprintln!("Test passes - returned exactly 1 object as requested");
-    } else {
-        assert!(
-            list.is_truncated().unwrap_or(false),
-            "Result should be truncated"
-        );
-        // Next marker should be present for pagination
-        assert!(list.next_marker().is_some(), "NextMarker should be present");
-    }
+    assert_eq!(contents.len(), 1);
+    assert_eq!(list.is_truncated(), Some(true));
+    let first = contents[0].key().unwrap();
+    let marker = list.next_marker().unwrap();
+    assert_eq!(marker, first);
+    assert!(!marker.starts_with(&format!("{TEST_ALLOWED_BUCKET2}/")));
+    let next = client
+        .list_objects()
+        .bucket(TEST_ALLOWED_BUCKET2)
+        .marker(marker)
+        .max_keys(1)
+        .send()
+        .await
+        .expect("list next V1 page");
+    assert_eq!(next.marker(), Some(marker));
+    assert!(next.contents()[0].key().unwrap() > first);
 
     handle.abort();
 }

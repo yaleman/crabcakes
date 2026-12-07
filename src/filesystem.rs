@@ -139,6 +139,33 @@ impl FilesystemService {
         Ok(buckets)
     }
 
+    /// List objects using S3's bucket-relative keys and pagination boundaries.
+    pub async fn list_bucket_directory(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        max_keys: usize,
+        start_after: Option<&str>,
+    ) -> Result<(Vec<DirectoryEntry>, Option<String>), std::io::Error> {
+        let bucket_prefix = format!("{bucket}/");
+        let storage_prefix = format!("{bucket_prefix}{prefix}");
+        let storage_start = start_after.map(|key| format!("{bucket_prefix}{key}"));
+        let (mut entries, next) = self
+            .list_directory(Some(&storage_prefix), max_keys, storage_start.as_deref())
+            .await?;
+
+        // Every result and pagination key comes from the exact bucket prefix above.
+        // Remove only that one component, even when the key itself starts with it.
+        for entry in &mut entries {
+            entry.key.replace_range(..bucket_prefix.len(), "");
+        }
+        let next = next.map(|mut key| {
+            key.replace_range(..bucket_prefix.len(), "");
+            key
+        });
+        Ok((entries, next))
+    }
+
     pub async fn list_directory(
         &self,
         prefix: Option<&str>,

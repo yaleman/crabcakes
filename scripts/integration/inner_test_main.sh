@@ -292,6 +292,17 @@ else
     exit 1
 fi
 
+# A key returned by the signed listing must work unchanged for object requests.
+LISTED_BATCH_KEY=$(aws s3api list-objects-v2 --bucket "$TEST_BUCKET2" \
+    --prefix "$TEST_BATCH_FILE1" --query 'Contents[0].Key' --output text \
+    --endpoint-url "$SERVER_ADDRESS") || exit 1
+if [ "$LISTED_BATCH_KEY" != "$TEST_BATCH_FILE1" ]; then
+    echo "ListObjectsV2 did not return a bucket-relative key"
+    exit 1
+fi
+aws s3api head-object --bucket "$TEST_BUCKET2" --key "$LISTED_BATCH_KEY" \
+    --endpoint-url "$SERVER_ADDRESS" >/dev/null || exit 1
+
 # Create delete request JSON for batch delete
 cat > "$TEMPDIR2/delete.json" <<EOF
 {
